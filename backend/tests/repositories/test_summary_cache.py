@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from collections.abc import Generator
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -19,6 +20,7 @@ from app.models import DataPointSeries, DataSource, SummaryRevision, User
 from app.repositories.data_point_series_repository import DataPointSeriesRepository
 from app.repositories.summary_cache import timestamp_bounds
 from app.schemas.enums import SeriesType, get_series_type_id
+from app.schemas.model_crud.activities import TimeSeriesSampleCreate
 from app.services.summaries_service import summaries_service
 from app.services.summary_warmup import warm_recent_summaries
 from tests.factories import DataSourceFactory, UserFactory
@@ -29,14 +31,24 @@ END = START + timedelta(days=14)
 
 @pytest.fixture(scope="module", autouse=True)
 def revision_triggers(engine: Engine) -> Generator[None]:
-    path = Path(__file__).parents[2] / "migrations/versions/2026_10_10_1800-f7a20c931db4_summary_read_cache.py"
+    versions = Path(__file__).parents[2] / "migrations/versions"
+    path = versions / "2026_10_10_1800-f7a20c931db4_summary_read_cache.py"
     spec = importlib.util.spec_from_file_location("summary_migration", path)
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    spec = importlib.util.spec_from_file_location(
+        "ingestion_migration", versions / "2026_11_29_1300-a6dcb972e421_skip_ingestion_only_cache_invalidation.py"
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    ingestion_migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ingestion_migration)
     with engine.begin() as connection:
         module.install_revision_triggers(connection)
+        with Operations.context(MigrationContext.configure(connection)):
+            ingestion_migration.upgrade()
     yield
     with engine.begin() as connection:
         for table in ("data_point_series", "data_source"):
@@ -77,6 +89,45 @@ def test_warm_cache_equals_database_and_invalidates_corrections(db: Session, zon
     db.delete(row)
     db.flush()
     assert repo.get_daily_activity_aggregates(db, source.user_id, START, END, zone) == []
+
+
+def test_energy_timestamp_refresh_keeps_cache_warm_but_corrections_invalidate(
+    db: Session, capsys: pytest.CaptureFixture[str]
+) -> None:
+    user = UserFactory()
+    repo = DataPointSeriesRepository(DataPointSeries)
+    sample = TimeSeriesSampleCreate(
+        id=uuid4(),
+        user_id=user.id,
+        source="google_health_api",
+        provider="google",
+        recorded_at=START + timedelta(hours=9),
+        value=50,
+        series_type=SeriesType.energy,
+        ingested_at=START + timedelta(days=1),
+    )
+    heart_rate = sample.model_copy(update={"id": uuid4(), "series_type": SeriesType.heart_rate, "ingested_at": None})
+    assert repo.bulk_create(db, [sample, heart_rate]).inserted == 2
+    expected = repo.get_daily_activity_aggregates(db, user.id, START, START + timedelta(days=1))
+    assert expected[0]["hr_avg"] == 50
+    capsys.readouterr()
+
+    assert int(repo.bulk_create(db, [heart_rate.model_copy(update={"id": uuid4()})])) == 0
+    replay = sample.model_copy(update={"id": uuid4(), "ingested_at": START + timedelta(days=2)})
+    assert repo.bulk_create(db, [replay]).updated == 1
+    assert repo.get_daily_activity_aggregates(db, user.id, START, START + timedelta(days=1)) == expected
+    warm_read = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert warm_read["event"] == "summary_read"
+    assert warm_read["cache_miss_days"] == 0
+    assert repo.get_google_energy_rows(db, user.id, START, END)[0][0].ingested_at == START + timedelta(days=2)
+
+    corrected = replay.model_copy(update={"id": uuid4(), "value": 80})
+    assert repo.bulk_create(db, [corrected]).updated == 1
+    result = repo.get_daily_activity_aggregates(db, user.id, START, START + timedelta(days=1))
+    corrected_read = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert corrected_read["cache_miss_days"] == 1
+    assert result == expected
+    assert repo.get_google_energy_rows(db, user.id, START, END)[0][0].value == 80
 
 
 def test_old_and_new_day_source_and_empty_days(db: Session) -> None:
@@ -200,6 +251,7 @@ def test_migration_upgrade_retry_and_downgrade(engine: Engine) -> None:
     for filename in [
         "2026_10_10_1800-f7a20c931db4_summary_read_cache.py",
         "2026_10_10_1801-d984315aa362_summary_cover.py",
+        "2026_11_29_1300-a6dcb972e421_skip_ingestion_only_cache_invalidation.py",
     ]:
         spec = importlib.util.spec_from_file_location("migration_" + filename[:16], versions / filename)
         assert spec is not None
@@ -220,10 +272,14 @@ def test_migration_upgrade_retry_and_downgrade(engine: Engine) -> None:
                 connection.commit()
                 modules[1].upgrade()
                 modules[1].upgrade()
+                modules[2].upgrade()
+                modules[2].upgrade()
                 valid = connection.execute(
                     text("SELECT indisvalid FROM pg_index WHERE indexrelid = 'ix_timeseries_summary_cover'::regclass")
                 ).scalar_one()
                 assert valid
+                connection.commit()
+                modules[2].downgrade()
                 connection.commit()
                 modules[1].downgrade()
                 modules[0].downgrade()

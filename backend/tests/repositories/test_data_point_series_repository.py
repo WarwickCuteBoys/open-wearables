@@ -677,6 +677,35 @@ class TestDataPointSeriesRepository:
         assert (second.inserted, second.updated) == (0, 1)
         assert int(second) == 1
 
+    def test_bulk_create_mixed_replay_writes_only_new_or_corrected_samples(
+        self, db: Session, series_repo: DataPointSeriesRepository
+    ) -> None:
+        user = UserFactory()
+        recorded_at = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        original = TimeSeriesSampleCreate(
+            id=uuid4(),
+            user_id=user.id,
+            source="google_health_api",
+            provider="google",
+            recorded_at=recorded_at,
+            value=72,
+            series_type=SeriesType.heart_rate,
+        )
+        steps = original.model_copy(update={"id": uuid4(), "value": 100, "series_type": SeriesType.steps})
+        assert series_repo.bulk_create(db, [original, steps]).inserted == 2
+
+        replay = original.model_copy(update={"id": uuid4()})
+        corrected = steps.model_copy(update={"id": uuid4(), "value": 125})
+        new = original.model_copy(update={"id": uuid4(), "recorded_at": recorded_at + timedelta(minutes=1)})
+        counts = series_repo.bulk_create(db, [replay, corrected, new])
+
+        assert (counts.inserted, counts.updated) == (1, 1)
+        db.expire_all()
+        for sample_id, value in ((original.id, 72), (steps.id, 125), (new.id, 72)):
+            stored = series_repo.get(db, sample_id)
+            assert stored is not None
+            assert stored.value == value
+
     @pytest.mark.parametrize(
         "correction",
         [
